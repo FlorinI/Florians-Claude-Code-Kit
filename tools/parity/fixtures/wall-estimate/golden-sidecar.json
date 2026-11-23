@@ -11,6 +11,7 @@
   "ctxAbsState": "red",
   "fillState": "orange",
   "toCompact": 167000,
+  "compactEstimate": true,
   "autoCompactOff": false,
   "costUsd": 8,
   "nextLegUsd": 0.8916820168310037,

@@ -397,13 +397,18 @@ const qSecondary = is1M ? fillSig : tokSig;
 // Past the wall (toCompact <= 0, the render's `wall NOW`) → say so; the sidecar keeps the true signed
 // measurement and only the prose branches, so a negative distance never reaches the reader.
 // A non-zero distance that rounds to 0k reads `<1k`: only toCompact === 0 is "at" the wall.
-const FmtDist = (t) => (t != null && psRound(Number(t) / 1000) === 0) ? BT + '<1k' + BT : FmtK(t);
+// An estimated distance (sidecar compactEstimate: the 1M `auto` window, where the line shows `~`)
+// carries the same `~`, inside the code span. An older sidecar has no flag and reads as authoritative.
+const FmtDist = (t) => {
+  const k = (t != null && psRound(Number(t) / 1000) === 0) ? BT + '<1k' + BT : FmtK(t);
+  return s.compactEstimate === true ? k.replace(BT, BT + '~') : k;
+};
 const qHeadroom = s.autoCompactOff === true
   ? 'auto-compact is off — no compaction will fire; the session runs to the raw window (manage context by hand)'
   : (typeof s.toCompact === 'number' && s.toCompact <= 0)
     ? (s.toCompact === 0
-      ? 'at the auto-compact wall — compaction is due on the next turn'
-      : 'past the auto-compact wall by ' + FmtDist(-s.toCompact) + ' — compaction is due on the next turn')
+      ? 'at the auto-compact wall — compaction is due on the next leg'
+      : 'past the auto-compact wall by ' + FmtDist(-s.toCompact) + ' — compaction is due on the next leg')
     : FmtDist(s.toCompact) + ' to compact';
 
 // ---- ACTIVITY (omit when sub-agents ran — activity% is agent-polluted) ----
@@ -447,7 +452,7 @@ let ycBasis;
 // The wall, whenever it is near, at or past, is the reason — and the line carries no continue-advice,
 // whatever cost and quality say (Florian's ruling 2026-10-14, "A, wall caps the headline").
 if (wallState === 'near') ycBasis = 'the auto-compact wall is near (' + FmtDist(s.toCompact) + ' to compact) — hand over / /clear before it compacts';
-else if (wallState === 'at' || wallState === 'past') ycBasis = wallState + ' the auto-compact wall — compaction is due on the next turn; hand over now';
+else if (wallState === 'at' || wallState === 'past') ycBasis = wallState + ' the auto-compact wall — compaction is due on the next leg; hand over now';
 else if (hLevel === 0) ycBasis = 'both axes fine — room to continue on recent context';
 else if (hLevel === 1) ycBasis = 'getting deeper but still fine — recent work stays sharp; only reaching back for details buried deep in old context softens, so hand over / /clear only if that is next';
 else if (hDriver === 'cost') ycBasis = 'cost is the pressure — hand over / /clear if cost matters; a few more legs are fine on recent context';

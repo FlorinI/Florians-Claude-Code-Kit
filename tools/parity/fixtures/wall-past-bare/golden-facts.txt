@@ -13,9 +13,9 @@ COLD: (omit)
 WARM_REWRITE_TAX: (none)
 QUALITY_LEAD: `975k`, red band — heavy degradation
 QUALITY_SECONDARY: `98%` fill — past the auto-compact wall
-QUALITY_HEADROOM: past the auto-compact wall by `8k` — compaction is due on the next turn
+QUALITY_HEADROOM: past the auto-compact wall by `~8k` — compaction is due on the next leg
 QUALITY_CAVEAT: stays sharp on recent work; only digging up details buried deep in a long history gets unreliable
 ACTIVITY: (omit)
 TRAJECTORY: flat, range `?`
 YOURCALL_POLARITY: -
-YOURCALL_BASIS: past the auto-compact wall — compaction is due on the next turn; hand over now
+YOURCALL_BASIS: past the auto-compact wall — compaction is due on the next leg; hand over now

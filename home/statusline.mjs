@@ -27,7 +27,7 @@ import { detectDialoguesInLine, detectDialoguesInText, dialogueStatus, resolveLi
 // Status-line software version (OUR version). Rendered as a trailing `bsl<ver>` badge.
 // Bump on any change that shifts what the numbers mean.
 // (The installer auto-ticks the BUILD digit on deploy of a changed cluster.)
-export const SL_VERSION = '6.1.20.0';
+export const SL_VERSION = '6.1.21.0';
 
 // The USER config home this session belongs to — CLAUDE_CONFIG_DIR when set, else ~/.claude. Every
 // user-level read (settings.json) and write (the quota file; the rollup caches and the snapshot when
@@ -147,7 +147,9 @@ function readAutoCompactWindow() {
 function CompactWindow(ctxSize) {
   const { win } = readAutoCompactWindow();
   if (typeof win === 'number') return { win: Math.min(win, ctxSize), estimate: false };
-  if (ctxSize >= 700000) return { win: AUTO_COMPACT_1M, estimate: true };   // 1M on `auto` → estimated default
+  // 1M on `auto` → estimated default, capped at the model's own window as CC's resolver caps it
+  // (a window in [700k, 1M) must never get a compaction point past its own end).
+  if (ctxSize >= 700000) return { win: Math.min(AUTO_COMPACT_1M, ctxSize), estimate: true };
   return { win: ctxSize, estimate: false };                                 // 200k `auto` ≈ the model window
 }
 // The compaction point, as CC 2.1.299 computes it from the resolved window:
@@ -1497,6 +1499,9 @@ try {
   // Auto-compact off → toCompact is null (there is no compaction point) + the always-present
   // autoCompactOff flag, so handover-facts can phrase headroom honestly instead of "N to compact".
   const toCompactTok = (!AC_OFF && !isNil(ctxUsed) && !isNil(ctxSize)) ? CompactAt(ctxSize) - ctxUsed : null;
+  // True exactly when the render marks the wall `~`: the window is the `auto` estimate and the wall
+  // is within 200k (or past). The fact sheet qualifies its distance from it.
+  const compactEstimate = toCompactTok !== null && toCompactTok < 200000 && CompactWindow(ctxSize).estimate;
   const activityPct = (aliveSec && Number(aliveSec) > 0 && !isNil(apiSec)) ? mathRoundD(100.0 * apiSec / aliveSec, 1) : null;
   let coldStakeUsd = null, coldState = null, coldCoolRemainSec = null;
   if (!isNil(coldStakes) && coldStakes >= COLD_PREMIUM_MIN_USD) {
@@ -1535,6 +1540,9 @@ try {
     ctxAbsState: absState,
     fillState: fillStateV,
     toCompact: toCompactTok,
+    // Present ONLY when toCompact is an estimate the line marks `~` (1M `auto`, within 200k of the
+    // wall). Additive + conditional, so no schema bump (the fastMode precedent).
+    ...(compactEstimate ? { compactEstimate: true } : {}),
     autoCompactOff: AC_OFF,
     costUsd: costUsd ?? null,
     nextLegUsd: forecast,

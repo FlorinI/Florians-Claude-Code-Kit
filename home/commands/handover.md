@@ -12,7 +12,7 @@ The arguments open with zero or more **keywords**, in any order and any case, ea
 
 | Keyword | Effect |
 |---|---|
-| `ok` | Non-interactive: default buckets, no triage prompt (see below). |
+| `ok` | Non-interactive: default buckets, no triage prompt (see below). The triage list is still always printed first, before anything is written. |
 | `push` | Commit and push everything this session changed, as the very last step (Step 5). |
 | `light` | No handover file: Step 4 is skipped. Everything else runs — the triage and the M, D and X items. |
 
@@ -31,7 +31,7 @@ Keywords combine freely, and repeating one changes nothing. Keyword reading stop
 
 ### `ok` — non-interactive
 
-With `ok`, run the flow **with the proposed default buckets and no confirmation prompt** — but NOT silently. Specifically, in this order:
+With `ok`, run the flow **with the proposed default buckets and no confirmation prompt** — but NOT silently. **Always show the user the triage list, even with `ok`: no tool call that writes, commits or pushes comes before it.** Specifically, in this order:
 
 1. Draft the eight coordinates (Step 1) internally. You do not need to print the long-form draft.
 2. **Print the Step-2 triage summary table** — the compact `N. [bucket] item` list, defaults already filled in, in the exact format the interactive flow uses (see Step 2). Show it BEFORE acting on or writing anything. This is the recap the user reacts to: because it lands before any M/D/X action or file write, the user can scan it and hit Esc to interrupt and correct course if a bucket is wrong.

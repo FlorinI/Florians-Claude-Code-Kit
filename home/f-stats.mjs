@@ -21,8 +21,8 @@
 // with process.exit(): on Node 24 a forced exit while the fetch's socket handles are still closing
 // trips a libuv assert (see the end of quota-probe.mjs).
 
-import { readFileSync } from 'node:fs';
-import { join, dirname, resolve } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { resolveConfigHome } from './sidecar-path.mjs';
@@ -207,11 +207,17 @@ async function main() {
   return table + (quota.message ? '\n' + quota.message + '\n' : '');
 }
 
+// Both sides through realpath: import.meta.url has symlinks and junctions resolved, process.argv[1]
+// does not, so a script reached through one (macOS /var -> /private/var, a dotfiles-managed ~/.claude)
+// would otherwise never run.
 function isMain() {
   if (!process.argv[1]) return false;
-  const self = fileURLToPath(import.meta.url);
-  const run = resolve(process.argv[1]);
-  return process.platform === 'win32' ? self.toLowerCase() === run.toLowerCase() : self === run;
+  const lc = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    return lc(realpathSync.native(process.argv[1])) === lc(realpathSync.native(fileURLToPath(import.meta.url)));
+  } catch {
+    return false;
+  }
 }
 
 if (isMain()) {

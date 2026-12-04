@@ -33,7 +33,7 @@ import { createServer } from 'node:http';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -386,6 +386,20 @@ test('SW2 — a reply with only 7-day headers: the payload carries seven_day onl
     assert.equal(q.sevenDay.usedPercentage, 34);
     assert.ok(!q.fiveHour, 'no 5-hour window stored');
   } finally { await srv.close(); sb.cleanup(); }
+});
+
+// A config home reached through a link (a dotfiles symlink, a Windows junction; on macOS the temp
+// folder itself sits behind /var → /private/var): the script must still know it was run, and answer.
+test('SW3 — run through a linked folder, the script still answers (here: the F1 sentence), never a silent empty exit', async () => {
+  const sb = mkSandbox();
+  try {
+    const kit = dirname(stubKit(sb));
+    const link = join(sb.root, 'kit-link');
+    symlinkSync(kit, link, 'junction');
+    const res = await runFStats(sb, { script: join(link, 'f-stats.mjs'), sid: null });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.replace(/\r\n/g, '\n'), F1 + '\n', 'the F1 sentence, exactly as through the real path');
+  } finally { sb.cleanup(); }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────

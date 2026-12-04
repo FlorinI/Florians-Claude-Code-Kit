@@ -33,7 +33,7 @@ import { createServer } from 'node:http';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -220,7 +220,12 @@ const stubbed = (stdout) => ({
   argv: JSON.parse(/^STUB-ARGV (.*)$/m.exec(stdout)?.[1] ?? 'null'),
   payload: JSON.parse(/^STUB-PAYLOAD (.*)$/m.exec(stdout)?.[1] ?? 'null'),
 });
-const samePath = (a, b) => (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));
+// Symlink-insensitive: a child's process.cwd() is the real path (macOS: /private/var/... for a
+// sandbox made under /var/...), so both sides go through realpath when they exist.
+const realOrResolved = (p) => { try { return realpathSync.native(p); } catch { return resolve(p); } };
+const samePath = (a, b) => (process.platform === 'win32'
+  ? realOrResolved(a).toLowerCase() === realOrResolved(b).toLowerCase()
+  : realOrResolved(a) === realOrResolved(b));
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
 // The payload (spec §2.2), from the builder directly.

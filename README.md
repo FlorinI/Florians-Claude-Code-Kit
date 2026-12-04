@@ -33,6 +33,9 @@ Each piece guards against a specific way agentic coding goes wrong:
 - **`/dialogue-convene`** — a two-party dialogue harness (the other party can be any agent, not just
   Claude Code); composes with `/grill-me` as an alignment gate.
 - **`/handover-check`** — a plain-language "is it time to hand over?" read of the current status line.
+- **`/f-stats`** — the status line's figures as one labeled table, on demand, in any session —
+  including the Claude Code desktop app, which runs no status line. It rebuilds the figures from the
+  session's transcript and asks the API for the quota gauges with one minimal request.
 - **`/identity` + the `cc` launcher** — *guard your attention across parallel sessions.* Name and
   color each session's terminal tab from a per-project identity file (`/identity` shows a color swatch
   and suggests names — no JSON by hand), so many open sessions stay legible at a glance

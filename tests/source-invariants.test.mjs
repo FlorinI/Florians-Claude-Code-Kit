@@ -627,13 +627,13 @@ test('D4-4 — the driver verb list has ONE home, and it is the file that owns t
   }
 });
 
-test('D4-5 — SL_VERSION is 6.1.21 (PATCH: auto-compact wall fixes)', () => {
+test('D4-5 — SL_VERSION is 6.2.0 (MINOR: table mode for /f-stats)', () => {
   const s = src('home/statusline.mjs');
   // The BUILD digit is auto-ticked by install.mjs on deploy, so pin X.Y.Z and let B float.
   const m = /export const SL_VERSION = '(\d+)\.(\d+)\.(\d+)\.(\d+)';/.exec(s);
   assert.ok(m, 'SL_VERSION must be a four-part version');
-  assert.equal(`${m[1]}.${m[2]}.${m[3]}`, '6.1.21',
-    'X.Y.Z is 6.1.21 (2026-11-23, PATCH): the `auto` estimate caps the window at the model\'s own, the sidecar flags an estimated wall distance (compactEstimate) and the fact sheet marks it `~` and says "next leg". Behavior-affecting fixes; no displayed number changes meaning. Not Y: no new capability or line. B resets to 0 and install.mjs ticks it from there');
+  assert.equal(`${m[1]}.${m[2]}.${m[3]}`, '6.2.0',
+    'X.Y.Z is 6.2.0 (2026-12-03, MINOR): `statusline.mjs --table`, the table /f-stats prints, is a new capability. No displayed number changes meaning, so not X. Z and B reset to 0 and install.mjs ticks B from there');
 });
 test('D4-6 — the docs describe the grid instead of the retired stack', () => {
   // Project rule: fix rot at its source. Both files are in the spec's scope (§12) and both would

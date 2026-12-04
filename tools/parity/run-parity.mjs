@@ -2,7 +2,8 @@
 //
 // For every fixture under tools/parity/fixtures/<name>/, feed the fixture stdin to the Node renderer
 // (home/statusline.mjs) and compare against committed goldens:
-//   1. rendered stdout  — must be BYTE-IDENTICAL to golden.txt (this is what the user sees).
+//   1. rendered stdout  — must be BYTE-IDENTICAL to golden.txt (this is what the user sees), except the
+//      trailing `bsl<ver>` badge and the spaces that right-align it, normalized on both sides (below).
 //   2. the session's sidecar JSON — STRUCTURALLY equal (float tolerance) to golden-sidecar.json.
 //
 // Run `node tools/parity/run-parity.mjs` (or `npm run parity`) to check; pass `--bless` to (re)write
@@ -258,9 +259,13 @@ function main() {
     }
     const goldenStdout = readFileSync(goldenStdoutPath);
     const goldenSidecar = JSON.parse(readFileSync(goldenSidecarPath, 'utf8'));
-    // The trailing `bsl<ver>` badge is the auto-ticked build number (set by the installer), orthogonal to
-    // rendering — normalize it on both sides so a build bump never fails the golden test.
-    const normVer = (buf) => buf.toString('utf8').replace(/bsl\d+(?:\.\d+)+/g, 'bsl<ver>');
+    // The trailing `bsl<ver>` badge is SL_VERSION (X.Y.Z bumped by hand, B auto-ticked by the installer),
+    // orthogonal to rendering — normalize it on both sides so no version change fails the golden test and
+    // none is a reason to re-bless. The badge is
+    // right-aligned, so the spaces before it (and any color codes between them and the badge) change with the
+    // version's length: normalize that padding too.
+    const normVer = (buf) => buf.toString('utf8')
+      .replace(/ *((?:\x1b\[[0-9;]*m)*)bsl\d+(?:\.\d+)+/g, '<pad>$1bsl<ver>');
     const stdoutOk = normVer(goldenStdout) === normVer(out.stdout);
     const sidecarDiffs = diffStruct(normSidecar(goldenSidecar), normSidecar(out.sidecar), 'sidecar');
     const ok = stdoutOk && sidecarDiffs.length === 0;

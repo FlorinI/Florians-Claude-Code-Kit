@@ -168,12 +168,39 @@ tints are a ground at 30% of each chip's own colour: a cost language. The dialog
 plum fill under white text: an attention signal. Plum appears nowhere else, so the fill means
 "dialogue" and nothing else.
 
+## Table mode — `/f-stats`
+
+`node statusline.mjs --table` computes the same figures and prints them as a two-column markdown
+table instead of the grid, with no color codes. `/f-stats` runs it through `f-stats.mjs`, which
+works in any session, including the Claude Code desktop app, which runs no status line: it rebuilds the
+payload from the session's transcript, asks the API for the quota figures with one minimal request, and
+prints the table. The request uses the session's own Claude Code login: the `CLAUDE_CODE_OAUTH_TOKEN`
+environment variable when it is set, else the config home's `.credentials.json` (on macOS with the
+default config home, the Keychain first, then that file). The token is never printed or stored.
+
+- **Rows:** Verdict (the same rule `/handover-check`'s headline uses), Model, Cost, Context, Leg trend,
+  the 5-hour and 7-day quota and runway rows, Sub-agents, Repo, Flags, one row per spotlight leg, and the
+  `bsl` build. A row with nothing to say is left out. The prospective cold row is never printed: the
+  command itself is a message, so the cache is warm.
+- **Quota colors become balls**, following the gauge's own rung color: 🟢 🟡 🟠 🔴, and no ball where
+  the line shows no color (below 50% consumed). The gauge itself is the line's gauge, character for
+  character, followed by `time elapsed` where the terminal line has a gray `time`.
+- **Table mode writes no file**: no snapshot, no stats or agents cache (both are built fresh from the
+  transcript), no quota file. `f-stats.mjs` stores its own quota reading, the only file it changes.
+- **Four differences from the terminal line:** dollars are priced from tokens at list prices rather
+  than taken from Claude Code's own total; effort is absent (the transcript does not record it); the
+  context window reads unknown below 200k tokens unless the settings name a 1M model, because the
+  transcript does not record the window either; and on a resumed session the table counts every run in
+  the transcript, sub-agents included, while the line counts only the current run.
+
 ## Determinism & testing
 
 The renderer writes a small per-session sidecar (`<sid>.sidecar.json`) beside its per-session stats,
 under `<project>/.claude/statusline-stats/` (`~/.claude/statusline-stats/` when there is no project). The parity goldens (`tools/parity/`) feed frozen stdin + a frozen clock into the engine
 in a throwaway HOME and assert the rendered bytes and the sidecar match committed references — so any
-change to the output is a deliberate, reviewed re-bless. Bless with the two explicit commands:
+change to the output is a deliberate, reviewed re-bless. The one exception is the trailing `bsl`
+version badge: the runner normalizes it and the spaces that right-align it, so a version change, whatever
+its length, moves no golden. Bless with the two explicit commands:
 
     node tools/parity/run-parity.mjs --bless
     node tools/parity/run-trio-parity.mjs --bless

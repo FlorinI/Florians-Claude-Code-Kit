@@ -3,7 +3,9 @@
 `run-parity.mjs` feeds each fixture's stdin to the Node renderer (`home/statusline.mjs`) and compares
 the result against committed goldens:
 
-- **stdout** (`golden.txt`) — must be **byte-identical** (this is what the user sees).
+- **stdout** (`golden.txt`) — must be **byte-identical** (this is what the user sees), except the trailing
+  `bsl<ver>` badge and the spaces that right-align it, which the runner normalizes on both sides: a version
+  change of any length moves no golden and is never a reason to re-bless.
 - **sidecar JSON** (`golden-sidecar.json`, vs `<cwd>/.claude/statusline-stats/<sid>.sidecar.json`) — **structurally
   equal** with float tolerance (`1e-9`), so a harmless float-formatting difference never fails a run.
 

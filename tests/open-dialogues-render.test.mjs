@@ -116,12 +116,20 @@ test('C-1c — cells: 17 and 18 with the pads; the gaps; `bsl` right-aligned at 
   const one = dlgRender(['open']).flags.right;
   assert.equal(one, aloneRow(' 1 dialogue open ', one));
   // Spec §5 "Placement", row 1 — `2 dialogues open` alone. The rule (the badge's 18 cells counted,
-  // bsl right-aligned) puts 25 spaces between `open` and `bsl`; the spec's own drawing shows 24, a
-  // one-cell miscount of the illustration, reported as a spec finding. This row pins the rule.
+  // bsl right-aligned) fills the gap between `open` and `bsl` so the badge ends at the column's last
+  // cell. The gap's width depends on the version's length (sprint 261203-f-stats, ruling C: a
+  // version-length change moves no pin), so it is derived from SL_VERSION as the source declares it,
+  // never written as a count. This row pins the rule.
   const two = dlgRender(['open', 'open']).flags.right;
   assert.equal(two.length, 9 + RIGHT_VALUE_W, 'the right half is the 7-cell label, the 2-cell gap and the full 53-cell value');
   assert.equal(two, aloneRow(' 2 dialogues open ', two));
-  assert.equal(two.indexOf('bsl') - two.indexOf('open') - 'open'.length, 25, 'the badge\'s right pad plus 24 spaces of padding');
+  const slVersion = /\bSL_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(readFileSync(ENGINE, 'utf8'));
+  assert.ok(slVersion, 'statusline.mjs declares SL_VERSION');
+  const bslToken = `bsl${slVersion[1]}`;
+  assert.ok(two.endsWith(bslToken), `the row ends with this build's badge ${bslToken}: ${JSON.stringify(two)}`);
+  assert.equal(two.indexOf('bsl') - two.indexOf('open') - 'open'.length,
+    1 + RIGHT_VALUE_W - cells(' 2 dialogues open ') - bslToken.length,
+    'the badge\'s right pad plus the padding that right-aligns bsl, whatever the version\'s length');
   // Spec §5 row 2 — the badge, then `fast on` three spaces later (pad plus gap). With fast mode on
   // and a cost present the fast-premium caveat also fires, which the spec's drawing leaves out.
   const fast = dlgRender(['open'], { payloadExtra: { fast_mode: true, output_style: { name: 'Explanatory' } } }).flags.right;

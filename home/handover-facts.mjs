@@ -5,10 +5,12 @@
 // compose step never derives a band, applies a threshold, or formats a fragment — it only weaves
 // these facts into prose. The headline COST rule is a MONEY rule: the absolute forecast next-leg $
 // on a three-rung dollar ladder (COST_FLOOR_FINE / COST_FLOOR_STEEP), nothing else. Output is a
-// labelled fact sheet consumed by the subagent — NOT pasted to the user. Read-only, off the hot
-// path (runs only when /handover-check is invoked).
+// labelled fact sheet consumed by the subagent — NOT pasted to the user. Off the hot path (runs only
+// when /handover-check is invoked). It writes one file: a copy of the snapshot it read, to
+// <config home>/handover-frozen.json, so the two charts read the same snapshot.
 //
-// All thresholds live in the TUNABLES block — recalibrate there; keep in sync with docs/status-line.md.
+// The headline rule and its tunables live in session-verdict.mjs (shared with /f-stats); every other
+// threshold lives in the TUNABLES block — recalibrate there; keep in sync with docs/status-line.md.
 // Numeric/clock semantics come from _sl-compat.mjs (psRound = [int]/[Math]::Round, fmtN = '{0:N2}',
 // mathRoundD = [Math]::Round(x,2), nowEpoch = the frozen-clock seam), so the fact sheet matches the
 // retired pwsh original byte-for-byte.
@@ -19,6 +21,7 @@ import { resolveSidecarPath, resolveConfigHome } from './sidecar-path.mjs';
 import { getScannedLegs, testColdLeg, testWarmRewriteLeg, ModelTier, priceWeight, readMult, median, COLD_PREMIUM_MIN_USD } from './leg-driver.mjs';
 import { psRound, fmtN, mathRoundD, nowEpoch } from './_sl-compat.mjs';
 import { sanitizeSessionName } from './sanitize-name.mjs';
+import { sessionVerdict } from './session-verdict.mjs';
 
 const BT = '`';          // literal backtick → inline-code spans render light-blue in the assistant message
 const MID = '·';    // ·
@@ -93,7 +96,7 @@ if (mySid && s.sessionId && String(mySid) !== String(s.sessionId)) {
 // FOREIGN. Placement is load-bearing: BEFORE the freeze copy below, so a snapshot this reader
 // rejects is never frozen and the two chart renderers never draw it.
 // NOTE this protects skew from schema 6 onward only. A reader BUILT before schema 6 has no guard and
-// never will; that window closes by installing this build in both config homes, not by this field.
+// never will; that window closes by installing this build in every config home, not by this field.
 const SIDECAR_SCHEMA = 6;
 const snapSchema = s.schema;
 const snapSchemaIsNum = typeof snapSchema === 'number' && Number.isFinite(snapSchema);
@@ -157,13 +160,10 @@ const warmTaxUsdScan = nWarmScan > 0
   : 0;
 
 // ---- TUNABLES (recalibrate here) ----
-// The two dollar floors ARE the cost verdict — a three-rung ladder on the forecast next-leg $:
-// below FINE → rung 0 (plenty of room) · FINE to STEEP → rung 2 (wind down soon) · at/above STEEP
-// → rung 3 (time to hand over). A missing forecast reads as rung 0.
-const COST_FLOOR_FINE = 0.28;
-const COST_FLOOR_STEEP = 0.45;
+// The headline rule's own tunables — the two dollar floors (COST_FLOOR_FINE / COST_FLOOR_STEEP) and
+// the near-wall lead (NEAR_WALL_LEAD) — live with the rule in session-verdict.mjs, which /f-stats
+// shares.
 const WINDOW_1M = 700000;       // windowSize at/above this is the 1M regime (token-count leads quality)
-const NEAR_WALL_LEAD = 0.10;    // fill band says "near the auto-compact wall" within this share of the window (ruling 2026-10-14)
 // The share of session spend at which the cold tax LEADS the Cost section (COST_COLD_LEAD). A
 // judgement call, not a measurement — tune it here; no doc quotes its value.
 const COLD_LEAD_SHARE = 1 / 3;
@@ -199,64 +199,33 @@ const nameSpan = sidecarName ? `${BT}${sidecarName}${BT} ${MID} ` : '';
 let identity = `**Reading** ${BT}${repo}${BT} ${MID} ${nameSpan}${BT}${sid8}${BT} ${MID} ${s.model} ${MID} ${FmtK(s.ctxTokens)} ctx ${MID} rendered ${BT}${ageF}${BT} ago`;
 if (stale) identity += ` ${BT}${WARN} snapshot looks stale${BT}`;
 
-// ---- WALL (auto-compact on, distance and window known) ----
-// One reading of where the session stands against the auto-compact wall, shared by the headline,
-// the fill band and YOUR CALL so they never disagree. "near" = the distance is at most
-// NEAR_WALL_LEAD of the window (Florian's ruling 2026-10-14, "Yes, warn within 10% of the wall");
-// "at"/"past" = toCompact 0 / negative. null when there is no wall to read (auto-compact off, or the
-// distance or the window is missing).
-const winSize = Number(s.windowSize);
-const wallKnown = s.autoCompactOff !== true && typeof s.toCompact === 'number' && winSize > 0;
-const wallState = !wallKnown ? null
-  : s.toCompact < 0 ? 'past'
-    : s.toCompact === 0 ? 'at'
-      : s.toCompact <= winSize * NEAR_WALL_LEAD ? 'near' : 'clear';
-// Florian's ruling 2026-10-14 ("A, wall caps the headline"): a near wall holds the headline at
-// "Wind down soon" or above; at or past it the headline is "Time to hand over".
-const wLevel = ({ near: 2, at: 3, past: 3 })[wallState] ?? 0;
-
-// ---- HEADLINE (max of quality, cost and the wall; cold never touches it). Cost rule: the dollar ladder. ----
-const absState = String(s.ctxAbsState);
-const rotLevel = ({ pristine: 0, green: 0, yellow: 1, orange: 2, red: 3 })[absState] ?? 0;
-const fillLevel = s.fillPct == null ? 0 : (Number(s.fillPct) < 50 ? 0 : (Number(s.fillPct) < 70 ? 2 : 3));
-const qLevel = Math.max(rotLevel, fillLevel);
+// ---- HEADLINE + WALL (session-verdict.mjs) ----
+// The headline is the max of quality, cost and the wall; cold never touches it. The rule lives in
+// session-verdict.mjs, shared with /f-stats. Its wall reading (wallKnown / wallState) is the one the
+// headline, the fill band and YOUR CALL all use, so they never disagree.
+const verdict = sessionVerdict(s);
+const { wallKnown, wallState, wLevel, absState, qLevel, nextUsd, cLevel } = verdict;
+const hLevel = verdict.level;
+const hPol = verdict.polarity;
+const hDriver = verdict.driver;
 const qWord = ({
   pristine: 'sharp', green: 'sharp',
   yellow: 'mild weakening on hard multi-fact recall',
   orange: 'real degradation on complex full-context reasoning',
   red: 'heavy degradation',
 })[absState] ?? 'sharp';
-const nextUsd = s.nextLegUsd != null ? Number(s.nextLegUsd) : null;
 const is1M = (Number(s.windowSize) >= WINDOW_1M);
 const sessionTier = ModelTier(mainModelKey);
 
-// The cost verdict is the MONEY, and only the money: the forecast next-leg $ on the two floors'
-// three-rung ladder. No depth normalization, no cross-session comparison — the sheet reports what a
-// leg costs, never whether that cost is "normal" for a session this deep.
-let cLevelRaw;
-if (nextUsd == null || nextUsd < COST_FLOOR_FINE) cLevelRaw = 0;
-else if (nextUsd < COST_FLOOR_STEEP) cLevelRaw = 1;
-else cLevelRaw = 2;
-const cLevel = ({ 0: 0, 1: 2 })[cLevelRaw] ?? 3;
-const hLevel = Math.max(qLevel, cLevel, wLevel);
-const hPol = hLevel <= 1 ? '+' : '-';
-// The driver names the wall only when the wall alone raised the level; otherwise cost vs quality as before.
-const hDriver = wLevel > Math.max(qLevel, cLevel) ? 'wall'
-  : (cLevel > qLevel ? 'cost' : (qLevel > cLevel ? 'quality' : 'both'));
-
 // The run's spend: CC's total minus the amount carried from earlier runs (runStartCostUsd, present only
 // when a resume restored an earlier total), floored at 0 — the figure every per-leg $ is priced from.
-// COST_TOTAL stays CC's own total.
-const runStartCostVal = Number(s.runStartCostUsd) > 0 ? Number(s.runStartCostUsd) : 0;
-const runSpendVal = runStartCostVal > 0 ? Math.max(0, Number(s.costUsd) - runStartCostVal) : Number(s.costUsd);
-// Agent-spend prominence, proportional to share of the run's spend (denominator matches the status
-// line's agentsUsd/runSpend): <1/3 = minor aside only (COST_DETAIL) · 1/3–1/2 = a headline tail · ≥1/2 = leads Cost.
-const agentShare = (Number(s.nAgents) > 0 && s.agentsUsd != null && runSpendVal > 0) ? Number(s.agentsUsd) / runSpendVal : null;
-const agentPct = agentShare != null ? psRound(agentShare * 100) : null;
-const agentTier = agentShare == null ? 'none' : (agentShare >= 0.5 ? 'lead' : (agentShare >= (1 / 3) ? 'headline' : 'minor'));
-let hText = ['Plenty of room', 'Getting deeper', 'Wind down soon', 'Time to hand over'][hLevel];
-// ⅓–½ tails the headline; ≥½ gets BOTH the headline tail AND the Cost-section lead (below).
-if (agentTier === 'headline' || agentTier === 'lead') hText += ` ${MID} sub-agents are ${agentPct}% of spend`;
+// COST_TOTAL stays CC's own total. Agent-spend prominence is proportional to the share of that spend:
+// <1/3 = minor aside only (COST_DETAIL) · 1/3–1/2 = a headline tail · ≥1/2 = leads Cost (below) as
+// well as tailing the headline.
+const runStartCostVal = verdict.runStartCost;
+const runSpendVal = verdict.runSpend;
+const { agentPct, agentTier } = verdict;
+const hText = verdict.text;
 
 // ---- COST ----
 const costLead = 'each leg ~' + FmtUsd(nextUsd);

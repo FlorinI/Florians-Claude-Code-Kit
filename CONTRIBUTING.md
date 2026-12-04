@@ -39,7 +39,9 @@ so nothing lands without review.
   npm run parity    # status-line + handover rendering goldens
   ```
 
-- The parity goldens assert the rendered status line byte-for-byte. If your change
+- The parity goldens assert the rendered status line byte-for-byte, apart from the
+  trailing `bsl` version badge and the padding that right-aligns it, so a version
+  bump alone needs no re-bless. If your change
   *intentionally* alters the output, re-bless with `npm run parity -- --bless` and
   **say so in the PR**, with a sentence on why the new output is correct. A silent
   golden change will get bounced.

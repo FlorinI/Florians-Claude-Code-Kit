@@ -1,9 +1,15 @@
 // statusline.mjs — the live status-line renderer.
 //
 // Reads the Claude Code stdin JSON, renders the multi-cluster ANSI line to stdout, and writes the
-// sidecar snapshot + per-session/agent rollup caches. All numeric formatting / rounding / timestamp
-// parsing goes through _sl-compat.mjs. Rendering is guarded by the Node golden test
-// (tools/parity/run-parity.mjs) against committed fixtures.
+// sidecar snapshot, the per-session/agent rollup caches and the config home's quota file. All
+// numeric formatting / rounding / timestamp parsing goes through _sl-compat.mjs. Rendering is guarded
+// by the Node golden test (tools/parity/run-parity.mjs) against committed fixtures.
+//
+// TABLE MODE (`statusline.mjs --table`, run by /f-stats through f-stats.mjs): the same computation
+// from a payload rebuilt from the transcript, printed as a plain markdown table instead of the grid,
+// and it WRITES NO FILE — no snapshot, no rollup or agents cache (both are built fresh in memory from
+// the transcript, never read), no quota file, no debug sample, no dialogue probe. A payload without
+// `cost.total_cost_usd` is priced from list prices. See docs/status-line.md, "Table mode".
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, readdirSync, openSync, readSync, closeSync, writeSync, unlinkSync } from 'node:fs';
 import { join, dirname, isAbsolute } from 'node:path';
@@ -23,11 +29,15 @@ import { resolveConfigHome } from './sidecar-path.mjs';
 import { sanitizeSessionName } from './sanitize-name.mjs';
 import { WriteQuotaFile, ReadQuotaFile, QuotaAbsence } from './quota-file.mjs';
 import { detectDialoguesInLine, detectDialoguesInText, dialogueStatus, resolveLimits, poolSizeFor } from './open-dialogues.mjs';
+import { sessionVerdict } from './session-verdict.mjs';
 
 // Status-line software version (OUR version). Rendered as a trailing `bsl<ver>` badge.
 // Bump on any change that shifts what the numbers mean.
 // (The installer auto-ticks the BUILD digit on deploy of a changed cluster.)
-export const SL_VERSION = '6.1.21.0';
+export const SL_VERSION = '6.2.0.1';
+
+// Table mode (see the header): read once, from the command line. Every write below is gated on it.
+const TABLE = process.argv.slice(2).includes('--table');
 
 // The USER config home this session belongs to — CLAUDE_CONFIG_DIR when set, else ~/.claude. Every
 // user-level read (settings.json) and write (the quota file; the rollup caches and the snapshot when
@@ -42,7 +52,7 @@ try { input_json = readFileSync(0, 'utf8'); } catch {}
 let d = {};
 try { d = JSON.parse(input_json); } catch { d = {}; }
 
-if (process.env.CLAUDE_STATUSLINE_DEBUG === '1') {
+if (process.env.CLAUDE_STATUSLINE_DEBUG === '1' && !TABLE) {
   try { writeFileSync(join(ConfigHome, 'statusline-input-sample.json'), input_json, 'utf8'); } catch {}
 }
 
@@ -346,11 +356,12 @@ function lastCostStateTotal(buf) {
 function UpdateSessionRollups(sessionId, tpath, currentCost, projRoot, mainModel, sessionName) {
   if (!sessionId || !tpath || !existsSync(tpath)) return null;
   const statsDir = join(claudeStateDir(projRoot), 'statusline-stats');
-  try { if (!existsSync(statsDir)) mkdirSync(statsDir, { recursive: true }); } catch {}
+  if (!TABLE) { try { if (!existsSync(statsDir)) mkdirSync(statsDir, { recursive: true }); } catch {} }
   const statsPath = join(statsDir, sessionId + '.json');
-  // The text as read, kept for the skip-unchanged compare at the write below.
+  // The text as read, kept for the skip-unchanged compare at the write below. Table mode never reads
+  // it: it starts from nothing, so no resume detection runs against a cost it never saw.
   let priorText = null;
-  try { if (existsSync(statsPath)) priorText = readFileSync(statsPath, 'utf8'); } catch {}
+  if (!TABLE) { try { if (existsSync(statsPath)) priorText = readFileSync(statsPath, 'utf8'); } catch {} }
   let r = null;
   if (priorText !== null) { try { r = JSON.parse(priorText); } catch { r = null; } }
   const hadPrior = r !== null;
@@ -648,11 +659,11 @@ function UpdateSessionRollups(sessionId, tpath, currentCost, projRoot, mainModel
   // whose Claude Code watches this folder. A sweep render always writes: the day-rollover trigger
   // above reads this file's mtime, and the forced write keeps it firing once per day, not per render.
   const outText = JSON.stringify(rOut, null, 2);
-  if (doSweep || outText !== priorText) {
+  if (!TABLE && (doSweep || outText !== priorText)) {
     try { atomicWriteFile(statsPath, outText); } catch {}
   }
 
-  if (doSweep) {
+  if (!TABLE && doSweep) {
     try {
       const cutoff = NOW - 7 * 86400;
       const stateMatch = (n) => n.endsWith('.json') || n.includes('.tmp.');
@@ -730,9 +741,10 @@ function UpdateAgentRollups(sessionId, tpath, projRoot, mainModelKey, runIdx) {
   const subDir = tpath.replace(/\.jsonl$/, '') + require_sep() + 'subagents';
   if (!existsSync(subDir)) return null;
   const statsDir = join(claudeStateDir(projRoot), 'statusline-stats');
-  try { if (!existsSync(statsDir)) mkdirSync(statsDir, { recursive: true }); } catch {}
+  if (!TABLE) { try { if (!existsSync(statsDir)) mkdirSync(statsDir, { recursive: true }); } catch {} }
   const cachePath = join(statsDir, sessionId + '.agents.json');
-  let cache = existsSync(cachePath) ? readJson(cachePath) : null;
+  // Table mode starts from nothing: the cache is built fresh in memory and never read or written.
+  let cache = (!TABLE && existsSync(cachePath)) ? readJson(cachePath) : null;
   // The file's content as read, re-serialized, for the skip-unchanged compare after the scan.
   const priorCacheText = (cache !== null && typeof cache === 'object') ? JSON.stringify(cache, null, 2) : null;
   if (cache === null || !('agents' in cache)) cache = { lastScanTs: 0, agents: [] };
@@ -849,7 +861,7 @@ function UpdateAgentRollups(sessionId, tpath, projRoot, mainModelKey, runIdx) {
       // render scans again — stat-only, through the mtime+size idle skip above.
       const unchanged = priorCacheText !== null
         && JSON.stringify({ ...cache, lastScanTs: priorScanTs }, null, 2) === priorCacheText;
-      if (!unchanged) { try { atomicWriteFile(cachePath, JSON.stringify(cache, null, 2)); } catch {} }
+      if (!unchanged && !TABLE) { try { atomicWriteFile(cachePath, JSON.stringify(cache, null, 2)); } catch {} }
     } catch {}
   }
   // This run's agents only: a prior run's agents are not in total_cost_usd, so they leave the
@@ -946,13 +958,14 @@ const sessionId = d?.session_id;
 // capped, and null rather than '' when it reduces to nothing. Never rendered here (the tab title +
 // CC's header already carry it) — persisted for handover-facts only.
 const sessionName = sanitizeSessionName(d?.session_name);
-const costUsd = d?.cost?.total_cost_usd;
+// `let`: table mode prices a payload that carries no total (see the list pricing below).
+let costUsd = d?.cost?.total_cost_usd;
 const ctxTok = d?.context_window?.total_input_tokens;
 const cwd = (d?.workspace?.current_dir) ? d.workspace.current_dir : d?.cwd;
 
 if (!isNil(costUsd)) costTotalPart = ColorCost(costUsd, '$' + fmtN(costUsd, 2));
 let rollup = null;
-if (sessionId && tpath && !isNil(costUsd)) rollup = UpdateSessionRollups(sessionId, tpath, costUsd, cwd, d?.model?.display_name ?? '', sessionName);
+if (sessionId && tpath && (!isNil(costUsd) || TABLE)) rollup = UpdateSessionRollups(sessionId, tpath, costUsd ?? 0, cwd, d?.model?.display_name ?? '', sessionName);
 
 // Open dialogues this session takes part in (open-dialogues.mjs). The rollup lists the dialogues the
 // session has joined; whether each is still open comes ONLY from the local state file the background
@@ -972,7 +985,7 @@ const openDialogues = (dlgStatus && dlgStatus.open >= 1)
 // for a run that started at $0), floored at 0. Every derived dollar below is priced from it; the
 // `$` total stays costUsd, CC's own figure.
 const runStartCost = rollup ? Number(rollup.runStartCost) || 0 : 0;
-const runSpend = (runStartCost > 0 && !isNil(costUsd)) ? Math.max(0, Number(costUsd) - runStartCost) : costUsd;
+let runSpend = (runStartCost > 0 && !isNil(costUsd)) ? Math.max(0, Number(costUsd) - runStartCost) : costUsd;
 let agentAgg = null;
 const runIdx = rollup ? Number(rollup.runIdx) || 0 : 0;
 const runStartLeg = rollup ? Number(rollup.runStartLeg) || 0 : 0;
@@ -1003,6 +1016,18 @@ const perLegEff = rollup ? rollup.perLegUnits.map((u, i) => {
 let runMainEff = 0; for (let i = runStartLeg; i < perLegEff.length; i++) runMainEff += perLegEff[i];
 const agentUnits = agentAgg ? Number(agentAgg.sumEffUnits) : 0;
 const totalUnits = runMainEff + agentUnits;
+// LIST PRICING, table mode only, and only when the payload carries no total (no caller sends one
+// today): the session is priced at the main model's list input price per unit — this run's effective
+// units (main legs + this run's sub-agents, already price-weighted to the main model) × that price.
+// Table mode builds its rollup and agents scan fresh, so it detects no resume: its "run" is the whole
+// transcript, earlier runs' legs and sub-agents included (the terminal line counts the current run only).
+// `base` below then IS the list price per unit, so every derived dollar follows from the code that
+// already computes it. A main model with no price row leaves costUsd absent: no dollar anywhere.
+// List prices exclude the fast premium, so the fast-mode caveat chip states the truth here too.
+if (TABLE && isNil(costUsd)) {
+  const listInput = inputPrice(mainModelKey);
+  if (listInput != null && totalUnits > 0) { costUsd = totalUnits * listInput / 1e6; runSpend = costUsd; }
+}
 let agentsUsd = null, mainSessionUsd = null, baseTrue = null;
 if (totalUnits > 0 && runSpend > 0) {
   baseTrue = Number(runSpend) / totalUnits;
@@ -1052,8 +1077,9 @@ if (rollup && !isNil(rollup.lastLegCost) && Number(rollup.lastLegCost) > 0) {
 // labelled `last`, a median labelled `last 8` would read as another member of the same series when
 // the two are different statistics — one realized leg versus the median of N.
 const recentN = Math.min(8, perLegCostArr.length);
+let recentUsd = null;
 if (recentN >= 2) {
-  const recentUsd = median(perLegCostArr.slice(-recentN));
+  recentUsd = median(perLegCostArr.slice(-recentN));
   costMedPart = DarkGray('med' + recentN + ' ') + ColorLegCell(recentUsd, '$' + fmtN(recentUsd, 2));
 }
 // The two $-reading caveats this cluster used to carry — the Fable/Opus gate calibration and the
@@ -1065,7 +1091,7 @@ if (recentN >= 2) {
 // last paid re-cache are gone; every counter that fed them is still computed and still reaches the
 // sidecar.
 let coldStakes = null, coldRemain = null, coldBand = null;
-let costColdPart = null;
+let costColdPart = null, coldTaxUsd = null;
 let coldValue = '';
 // Model-true cold-tax units — ONE pricing path for the chip and the sidecar. When the per-cold-leg
 // records are complete, each leg's avoidable units are priced at the model that paid them: the
@@ -1094,6 +1120,7 @@ if (rollup && Array.isArray(rollup.coldLegs) && rollup.coldLegs.length > 0
 }
 if (rollup && nColdCounted >= 1 && totalUnits > 0 && runSpend > 0) {
   const coldTax = baseTrue * coldUnitsEff;
+  coldTaxUsd = coldTax;
   costColdPart = DarkGray('cold ') + ColorCost(coldTax, '$' + fmtN(coldTax, 2));
 }
 // Prospective: what a cold resume would cost from here — the only thing this row displays. Gates are
@@ -1226,6 +1253,7 @@ if (tpath && existsSync(tpath)) {
 // array, so the widget shows its shape instead of an unexplained gap.
 const TREND_SLOT_W = 6;
 let trendValue = '';
+let trendBuckets = [];   // the strip's cells, oldest to newest, null = placeholder (the table reads it)
 {
   const maxBuckets = 8;
   const costs = perLegCostArr.slice();
@@ -1247,6 +1275,7 @@ let trendValue = '';
   }
   const missing = maxBuckets - bucketAvgs.length;
   if (missing > 0) { const pad = new Array(missing).fill(null); bucketAvgs = pad.concat(bucketAvgs); }
+  trendBuckets = bucketAvgs;
   // The value is left-aligned so the $ signs line up across the strip, and the tint covers the
   // WHOLE slot — pad included — so adjacent chips form one continuous band. A value needing 6 or
   // more cells (a leg >= $10) keeps its one tinted pad space and pushes the row's tail right by one.
@@ -1410,7 +1439,7 @@ if (rollup && ('recentLegs' in rollup) && !isNil(baseTrue) && baseTrue > 0
     const idx = String(Number(rec.idx));
     // An index of 5 or more digits drops the separating space rather than pushing the value column.
     const label = glyph + (idx.length >= 5 ? '' : ' ') + DarkGray(idx);
-    blRows.push({ legsAgo, label, usd, drv: getDriver(rec) });
+    blRows.push({ legsAgo, label, usd, drv: getDriver(rec), idx, cold: testColdLeg(rec) });
   }
   blRows.sort((a, b) => a.legsAgo - b.legsAgo);
   bigLegCells = blRows;
@@ -1485,7 +1514,7 @@ function sidecarNeedsWrite(snap, prev) {
 }
 let sidecarSnapshot = null;
 function writeSidecar(snap) {
-  if (!sidecarPath) return;
+  if (!sidecarPath || TABLE) return;
   if (!sidecarNeedsWrite(snap, readJson(sidecarPath))) return;
   const dir = dirname(sidecarPath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -1512,7 +1541,7 @@ try {
     } else coldState = 'idle-cold';
   }
   // gitRepo carry-forward: the session's own snapshot (null without a session_id).
-  const prevSnap = sidecarPath ? readJson(sidecarPath) : null;
+  const prevSnap = (sidecarPath && !TABLE) ? readJson(sidecarPath) : null;
   const prevGitRepo = (prevSnap && !isNil(prevSnap.gitRepo)) ? prevSnap.gitRepo : null;
   const snapshot = {
     schema: 6,
@@ -1610,7 +1639,8 @@ try {
 // `clockStamp`: a render with no banked leg stamped its reading with the render clock, which is no
 // observation, so its reading never wins a tie (quota-file.mjs, MergeQuotaWindow rule 4). An idle
 // no-turn session's renders are then total ties and the file's bytes do not move.
-WriteQuotaFile(ConfigHome, quotaWindows, { fiveHourAbsent, clockStamp: !quotaFromLeg });
+// Table mode writes no file: /f-stats stores its own reading before it runs the table.
+if (!TABLE) WriteQuotaFile(ConfigHome, quotaWindows, { fiveHourAbsent, clockStamp: !quotaFromLeg });
 const quotaFile = ReadQuotaFile(ConfigHome);
 const q5Absence = q5 ? null : QuotaAbsence('fiveHour', q7 !== null, quotaFile, NOW);
 const q7Absence = q7 ? null : QuotaAbsence('sevenDay', q5 !== null, quotaFile, NOW);
@@ -1618,7 +1648,7 @@ const q7Absence = q7 ? null : QuotaAbsence('sevenDay', q5 !== null, quotaFile, N
 // === Cluster 6: git ========================================================
 // The sync glyph is hoisted out of the porcelain parse so the repo cluster can render it during
 // row assembly at the end of the file — the two-phase sidecar write must not wait on git.
-let gitSync = null;
+let gitSync = null, gitSyncText = '';
 let repo = null;
 let gitOwner = '', gitName = '', gitBranch = '';
 if (cwd) {
@@ -1644,6 +1674,7 @@ if (cwd) {
     else if (behind > 0) sync = Yellow(`↓${behind}`);
     else sync = Green('✓');
     if (dirty) sync = Yellow('*') + sync;
+    gitSyncText = sync.replace(ANSI_RE, '');
     let remote = '';
     let remoteUrl = null;
     try { remoteUrl = execFileSync('git', ['-C', cwd, '--no-optional-locks', 'remote', 'get-url', 'origin'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
@@ -1768,7 +1799,86 @@ for (let i = 0; i < bigLegCells.length; i += 2) {
     b ? b.label : '', b ? SpotlightValue(b, RIGHT_VALUE_W, false) : ''));
 }
 
-process.stdout.write(rows.filter(Boolean).join('\n'));
+// === Table mode: the same figures as a plain markdown table (/f-stats) ====================
+// Two columns, `| Item | Value |`, rows in a fixed order, a row with nothing to say left out. No ANSI
+// anywhere; a `|` inside a value is escaped. Every number goes through the formatter the grid uses
+// for that figure, so a reading prints the same digits here as on the line. The prospective cold row
+// is never printed: /f-stats runs on a command, so the cache is warm by definition. The Verdict row
+// is the shared verdict (session-verdict.mjs) read off the snapshot this render built in memory — the
+// same keys /handover-check reads off the saved one.
+// The quota balls follow the gauge's color as the ladder sets it, so they cannot disagree with the
+// line: no color (below the verdict floor) → no ball. The word after the gauge is `time elapsed`: the
+// terminal line draws `time` in dark gray as a legend, and a table has no gray to mark it so.
+const QUOTA_BALLS = { '32': '🟢', '38;5;220': '🟡', '38;5;208': '🟠', '1;31': '🔴' };
+function tableQuotaRows(label, c, absence) {
+  if (!c) return [[`${label} quota`, QUOTA_ABSENT_TEXT[absence] ?? 'n/a']];
+  const ball = c.col ? QUOTA_BALLS[c.col] ?? '' : '';
+  const gauge = (ball ? ball + ' ' : '') + '`' + c.mid + '` time elapsed' + (c.verdict ? ' · ' + c.verdict : '');
+  const out = [[`${label} quota`, gauge]];
+  const runway = [c.detail, c.resets].filter(Boolean).join(' · ');
+  if (runway) out.push([`${label} runway`, runway]);
+  return out;
+}
+function buildTable() {
+  const rows = [];
+  const add = (item, value) => { if (value) rows.push([item, value]); };
+  add('Verdict', sidecarSnapshot ? sessionVerdict(sidecarSnapshot).text : '');
+  if (d?.model?.display_name) {
+    add('Model', [String(d.model.display_name), d?.effort?.level ? 'effort ' + d.effort.level : '',
+      version ? 'Claude Code ' + version : ''].filter(Boolean).join(' · '));
+  }
+  const money = (v) => '$' + fmtN(v, 2);
+  if (!isNil(costUsd)) {
+    const lastLegUsd = perLegCostArr.length > 0 ? perLegCostArr[perLegCostArr.length - 1] : null;
+    add('Cost', [money(costUsd) + ' total',
+      !isNil(lastLegUsd) && lastLegUsd > 0 ? 'last leg ' + money(lastLegUsd) : '',
+      !isNil(forecast) ? 'next leg ' + money(forecast) : '',
+      !isNil(recentUsd) ? `median of last ${recentN} legs ` + money(recentUsd) : '',
+      !isNil(coldTaxUsd) ? 'cold-cache tax ' + money(coldTaxUsd) : ''].filter(Boolean).join(' · '));
+  } else if (mainModelKey) {
+    add('Cost', 'no list price for ' + mainModelKey);
+  }
+  if (!isNil(ctxUsed)) {
+    if (isNil(ctxSize)) add('Context', FmtNum(ctxUsed) + ' tokens · window size unknown');
+    else {
+      let wallText;
+      if (AC_OFF) wallText = 'auto-compact off';
+      else {
+        const cw = CompactWindow(ctxSize);
+        const remaining = CompactPoint(cw.win) - ctxUsed;
+        const est = (cw.estimate && remaining < 200000) ? '~' : '';
+        wallText = remaining > 0 ? 'auto-compact in ' + est + FmtNum(remaining) : 'auto-compact ' + est + 'NOW';
+      }
+      add('Context', FmtNum(ctxUsed) + ' of ' + FmtNum(ctxSize) + ' tokens · ' + wallText);
+    }
+  }
+  const cells = trendBuckets.filter((c) => !isNil(c)).map(money);
+  if (cells.length > 0) {
+    const n = perLegCostArr.length;
+    add('Leg trend', cells.join(' ') + ` · ${n} ${n === 1 ? 'leg' : 'legs'}`);
+  }
+  if (d?.rate_limits) {
+    for (const r of tableQuotaRows('5-hour', q5, q5Absence)) add(r[0], r[1]);
+    for (const r of tableQuotaRows('7-day', q7, q7Absence)) add(r[0], r[1]);
+  }
+  if (agentAgg && Number(agentAgg.nAgents) > 0) {
+    const nA = Number(agentAgg.nAgents);
+    const parts = [`${nA} ${nA === 1 ? 'agent' : 'agents'}`, 'peak contexts ' + FmtNum(Number(agentAgg.sumMaxCtx)) + ' combined'];
+    if (!isNil(agentsUsd)) {
+      parts.push(money(agentsUsd) + (runSpend > 0 ? ` (${psRound(100.0 * Number(agentsUsd) / Number(runSpend))}% of spend)` : ''));
+    }
+    parts.push(fmtN(Number(agentAgg.sumLegs) / nA, 1) + ' legs per agent');
+    add('Sub-agents', parts.join(' · '));
+  }
+  add('Repo', repo ? rtrim(repo + ' ' + gitSyncText) : 'no repo');
+  add('Flags', flagChips.map((c) => c.replace(ANSI_RE, '').trim().replace(/\s+/g, ' ')).join(' · '));
+  for (const b of bigLegCells) add(`Big leg ${b.idx}`, `${b.cold ? '❆' : '◆'} ${money(b.usd)} ${b.drv}`);
+  add('Status line build', 'bsl' + SL_VERSION);
+  const esc = (s) => String(s).replace(ANSI_RE, '').replace(/\|/g, '\\|');
+  return ['| Item | Value |', '|---|---|', ...rows.map(([k, v]) => `| ${esc(k)} | ${esc(v)} |`)].join('\n') + '\n';
+}
+
+process.stdout.write(TABLE ? buildTable() : rows.filter(Boolean).join('\n'));
 
 // === The dialogue probe start (after the render is written) ================
 // A probe is due when a dialogue that is not closed has no state entry or one older than the probe
@@ -1845,7 +1955,7 @@ function startDialogueProbe(statsPath, statePath, guardPath, limits, nDialogues)
   const body = JSON.stringify({ pid: child.pid, startedAt: NOW });
   try { atomicWriteFile(guardPath, body); } catch { try { writeFileSync(guardPath, body, 'utf8'); } catch {} }
 }
-if (dlgStatus && dlgStatus.due && sessionId && process.env.CLAUDE_SL_DIALOGUE_PROBE !== 'off') {
+if (!TABLE && dlgStatus && dlgStatus.due && sessionId && process.env.CLAUDE_SL_DIALOGUE_PROBE !== 'off') {
   try {
     startDialogueProbe(join(dlgStatsDir, sessionId + '.json'), dlgStatePath,
       join(dlgStatsDir, sessionId + '.dialogue-probe.json'), DLG_LIMITS, dlgList.length);

@@ -6,13 +6,14 @@
 //
 // Every engine run here goes to a CHILD `node statusline.mjs` in a throwaway home + project dir, with
 // CLAUDE_SL_DIALOGUE_PROBE=off unless the caller passes a probe setting (test-plan shared rules). Every
-// real probe runs as a child too, with the CLAUDE_SL_DIALOGUE_* limits cut well under a second, so a
+// real probe runs as a child too, with the CLAUDE_SL_DIALOGUE_* limits bounded (FAST_LIMITS), so a
 // hanging read can never keep `node --test` alive. A row that lets a real probe start must call
 // `waitProbeExit` on the pid recorded in the guard before it removes its temp directory: the probe never
 // deletes its guard, so waiting for the guard to disappear would wait forever (test-plan finding N5).
 
 import {
   mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync,
+  openSync, closeSync, statSync, utimesSync,
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,10 +89,13 @@ export function sandbox(prefix = 'odlg') {
     statePath: (sid) => join(statsDir, `${sid}.dialogues.json`),
     guardPath: (sid) => join(statsDir, `${sid}.dialogue-probe.json`),
     async cleanup() {
-      // Every registered pid is a probe or stub this row started; a row that needed it to finish has
-      // already waited. End the rest, then wait until each is really gone before deleting the dir.
-      for (const pid of pids) { try { process.kill(pid); } catch { /* already exited */ } }
-      for (const pid of pids) await waitProbeExit(pid, 30000);
+      // Every registered pid was a probe or stub this row started; a row that needed it to finish has
+      // already waited. Only the ones STILL running the probe or the stub are ended and waited for: a
+      // registered pid whose process has exited is, under a loaded suite, another process within
+      // seconds (deadPid() above), and ending or waiting on it killed or stalled another test file.
+      const ours = ownProbePids(pids);
+      for (const pid of ours) { try { process.kill(pid); } catch { /* already exited */ } }
+      for (const pid of ours) await waitProbeExit(pid, 30000);
       rmSync(root, { recursive: true, force: true });
     },
   };
@@ -172,12 +176,35 @@ export const entryFor = (entries, p) => entries.find((e) => hasPath(e, p));
 
 // ---- the module's three CLIs --------------------------------------------------------------------
 // Each runs as a child with a timeout, so a hang fails the row instead of the whole suite.
+// `ms` is the parent's wall clock around the whole spawn. `runMs` starts when the child's own code
+// starts (a --require preload stamps the time), so it leaves out process creation and node's start-up,
+// which a loaded machine stretches past a second; a row that bounds how long a read took uses
+// runMs. null when the stamp is missing (the child never got that far).
+let selfStartPreload = null;
+function startStampPreload() {
+  if (!selfStartPreload) {
+    const dir = mkdtempSync(join(tmpdir(), 'odlg-t0-'));
+    process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* left in temp */ } });
+    selfStartPreload = join(dir, 'start-stamp.cjs');
+    // The variable is removed once stamped, so a process the CLI starts never restamps it.
+    writeFileSync(selfStartPreload, "if (process.env.ODLG_T0_FILE) { require('fs').writeFileSync(process.env.ODLG_T0_FILE, String(Date.now())); delete process.env.ODLG_T0_FILE; }\n");
+  }
+  return selfStartPreload;
+}
+let stampSeq = 0;
 export function cli(args, { env = {}, sb, timeout = 20000, input, module = MODULE } = {}) {
+  const stamp = join(tmpdir(), `odlg-t0-${process.pid}-${++stampSeq}.txt`);
+  // Forward slashes: inside NODE_OPTIONS' double quotes a backslash is an escape.
+  const timing = { NODE_OPTIONS: `--require "${startStampPreload().replace(/\\/g, '/')}"`, ODLG_T0_FILE: stamp };
+  const full = { ...timing, ...env };
   const t0 = Date.now();
   const r = spawnSync(process.execPath, [module, ...args], {
-    env: sb ? childEnv(sb, env) : { ...process.env, ...env }, encoding: 'utf8', timeout, windowsHide: true, input,
+    env: sb ? childEnv(sb, full) : { ...process.env, ...full }, encoding: 'utf8', timeout, windowsHide: true, input,
   });
-  return { status: r.status, signal: r.signal, stdout: r.stdout || '', stderr: r.stderr || '', ms: Date.now() - t0, error: r.error };
+  const t1 = Date.now();
+  let runMs = null;
+  try { runMs = t1 - Number(readFileSync(stamp, 'utf8')); rmSync(stamp, { force: true }); } catch { /* no stamp */ }
+  return { status: r.status, signal: r.signal, stdout: r.stdout || '', stderr: r.stderr || '', ms: t1 - t0, runMs, error: r.error };
 }
 export function cliAsync(args, { env = {}, sb } = {}) {
   const child = spawn(process.execPath, [MODULE, ...args], { env: sb ? childEnv(sb, env) : { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -188,16 +215,46 @@ export function cliAsync(args, { env = {}, sb } = {}) {
   return { child, done };
 }
 
-// Short limits for every real probe / --session / --close a row runs (spec §4 test seam).
+// Bounded limits for every real probe / --session / --close a row runs (spec §4 test seam). They bound
+// a hang, so no read can keep `node --test` alive, and they are sized for a loaded machine: a row that
+// reads ordinary fixtures proves what the file says, never how fast it is read, and at 300 ms per file
+// a full parallel run (antivirus scanning each freshly written fixture included) cut ordinary reads
+// short, so Q-1 and S-17 read fixtures as `unreadable`. A row about the limits themselves sets its own
+// (HANG_FILE_MS and the explicit deadlines in open-dialogues.test.mjs).
 export const FAST_LIMITS = {
-  CLAUDE_SL_DIALOGUE_FILE_MS: 300,
-  CLAUDE_SL_DIALOGUE_DEADLINE_MS: 1500,
+  CLAUDE_SL_DIALOGUE_FILE_MS: 5000,
+  CLAUDE_SL_DIALOGUE_DEADLINE_MS: 15000,
 };
 
 // ---- processes ----------------------------------------------------------------------------------
 export function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+// The pids among `pids` that are alive AND still run the probe (open-dialogues.mjs) or the stub
+// (stub-probe.mjs), read from each process's command line. A pid whose command line cannot be read
+// counts as not ours: leaving a stray probe to its own sub-second limits is harmless, killing a
+// stranger is not.
+export function ownProbePids(pids) {
+  const live = [...new Set(pids)].filter(pidAlive);
+  if (!live.length) return [];
+  const marks = ['open-dialogues.mjs', 'stub-probe.mjs'];
+  let lines = [];
+  if (IS_WIN) {
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process -Filter "${live.map((p) => `ProcessId = ${p}`).join(' OR ')}" | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }`],
+    { encoding: 'utf8', timeout: 60000, windowsHide: true });
+    lines = String(r.stdout || '').split(/\r?\n/);
+  } else {
+    const r = spawnSync('ps', ['-o', 'pid=,args=', '-p', live.join(',')], { encoding: 'utf8', timeout: 60000 });
+    lines = String(r.stdout || '').split(/\r?\n/);
+  }
+  const out = [];
+  for (const l of lines) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(l);
+    if (m && live.includes(Number(m[1])) && marks.some((k) => m[2].includes(k))) out.push(Number(m[1]));
+  }
+  return out;
 }
 export async function waitProbeExit(pid, timeoutMs = 30000) {
   const t0 = Date.now();
@@ -235,10 +292,37 @@ export async function guardPid(sb, sid, timeoutMs = 5000) {
 // wait keeps its per-file limit well under 2 s, so the limit ends the read rather than the network,
 // and asserts it really waited. Returns { path, close }; close() releases a FIFO-side resource where
 // there is one (none today) and is safe to call either way.
+//
+// "Fresh" holds across processes through a ledger in the temp folder: one empty file per address,
+// claimed with an exclusive create and stamped by its modification time. A full run starts several
+// processes that take addresses (this suite, the exported kit's copy of it run by export-surface X3,
+// a second run minutes later), and a random start alone let one take an address another had failed
+// minutes before: the open then failed at once, and the hang rows read "did not hang" (S-5b, K-6, ST-2,
+// K-12c under a full parallel run, 4 Dec 2026). An address is reused only after UNC_REUSE_MS; when
+// every address is younger, the oldest is taken.
 const TEST_NETS = ['192.0.2', '198.51.100', '203.0.113'];
-let uncSeq = Math.floor(Math.random() * TEST_NETS.length * 254);
+const UNC_POOL = TEST_NETS.length * 254;
+const UNC_LEDGER = join(tmpdir(), 'odlg-unc-ledger');
+const UNC_REUSE_MS = 30 * 60 * 1000;
+let uncSeq = Math.floor(Math.random() * UNC_POOL);
+function claimUncIndex() {
+  try { mkdirSync(UNC_LEDGER, { recursive: true }); } catch { /* claims below fail, and the fallback serves */ }
+  let oldest = null;
+  for (let k = 0; k < UNC_POOL; k++) {
+    const i = (uncSeq++) % UNC_POOL;
+    const f = join(UNC_LEDGER, String(i));
+    try { closeSync(openSync(f, 'wx')); return i; } catch { /* claimed before */ }
+    try {
+      const age = Date.now() - statSync(f).mtimeMs;
+      if (age > UNC_REUSE_MS) { const t = new Date(); utimesSync(f, t, t); return i; }
+      if (!oldest || age > oldest.age) oldest = { i, age };
+    } catch { /* vanished: try the next */ }
+  }
+  if (oldest) { try { const t = new Date(); utimesSync(join(UNC_LEDGER, String(oldest.i)), t, t); } catch { /* best effort */ } return oldest.i; }
+  return (uncSeq++) % UNC_POOL;
+}
 const freshUnc = (name) => {
-  const i = (uncSeq++) % (TEST_NETS.length * 254);
+  const i = claimUncIndex();
   return `\\\\${TEST_NETS[Math.floor(i / 254)]}.${(i % 254) + 1}\\x\\${name}-dialogue.md`;
 };
 export async function hangingPath(dir, name = 'hang') {

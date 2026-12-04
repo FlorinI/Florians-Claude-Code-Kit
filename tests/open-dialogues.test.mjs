@@ -10,7 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import {
   REPO, MODULE, ENGINE, FIXDIR, STUB, NOW, PS_TEMPLATE, psWatch, bashWatch, legLine, toolLine, userLine,
   sandbox, render, renderAsync, writeTranscript, readJson, readJsonOr, dialoguesOf, keyOf, hasPath, hasValue,
-  entryFor, cli, cliAsync, FAST_LIMITS, pidAlive, waitProbeExit, sleep, deadPid, guardPid, hangingPath,
+  entryFor, cli, cliAsync, FAST_LIMITS, pidAlive, waitProbeExit, ownProbePids, sleep, deadPid, guardPid, hangingPath,
   fixtureText, placeFixture, placeSessionTranscript, lsDir, strip, noOfflineHang, childEnv,
 } from './_open-dialogues-harness.mjs';
 
@@ -76,7 +76,12 @@ const stateEntry = (st, file) => (st && st.dialogues ? st.dialogues[keyOf(file)]
 // Windows, so the limit is what ends the read. A hang row proves it really waited by finishing no
 // sooner than its limit, and proves the limit ended it by finishing soon after (node startup included).
 const HANG_FILE_MS = 500;
-function assertNearLimit(ms, limitMs, what) {
+// `run` is a cli() result (or anything with ms and runMs). The bounds are read on the child's own clock
+// (runMs, from the moment its code starts), so process creation and node's start-up, which a loaded
+// machine stretches past the 1.2 s margin, are not counted against the limit; the parent's clock (ms)
+// is the fallback when the child left no start stamp.
+function assertNearLimit(run, limitMs, what) {
+  const ms = run.runMs ?? run.ms;
   assert.ok(ms >= limitMs, `${what}: finished in ${ms} ms, before its ${limitMs} ms limit — the path did not hang, so the row tested nothing`);
   assert.ok(ms < limitMs + 1200, `${what}: finished in ${ms} ms, long after its ${limitMs} ms limit`);
 }
@@ -449,7 +454,7 @@ test('Q-3 — a hanging path is `unreadable` within the per-file limit; five at 
     // takes to fail by itself): ending near the limit proves the limit, not the network, ended it.
     const one = probe(sb, r1, { CLAUDE_SL_DIALOGUE_FILE_MS: HANG_FILE_MS, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 6000 });
     assert.equal(one.error, undefined, `probe did not finish: ${one.error}`);
-    assertNearLimit(one.ms, HANG_FILE_MS, 'one hanging file ends at its per-file limit');
+    assertNearLimit(one, HANG_FILE_MS, 'one hanging file ends at its per-file limit');
     assert.equal(stateEntry(readJson(r1.state), hangs[0].path)?.state, 'unreadable');
 
     for (let i = 1; i <= 5; i++) hangs.push(await hangingPath(sb.files, `h${i}`));
@@ -462,7 +467,7 @@ test('Q-3 — a hanging path is `unreadable` within the per-file limit; five at 
     // so only the hard deadline can end this probe.
     const res = probe(sb, r5, { CLAUDE_SL_DIALOGUE_FILE_MS: 20000, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 1000 });
     assert.equal(res.error, undefined, `probe did not finish: ${res.error}`);
-    assertNearLimit(res.ms, 1000, 'five pending reads: the probe ends at its hard deadline');
+    assertNearLimit(res, 1000, 'five pending reads: the probe ends at its hard deadline');
     const st = readJsonOr(r5.state);
     assert.ok(st, 'the state file is written at the deadline');
     for (const p of five) assert.equal(stateEntry(st, p)?.state, 'unreadable', `${p} is unreadable`);
@@ -491,7 +496,7 @@ test('Q-4 — closed is final: re-probing a closed entry over a hanging path end
     else execFileSync('mkfifo', [f]);
     placeFixture(sb, 'baton-to-other-dialogue.md', { as: 'later-dialogue.md' });
     const res = probe(sb, r, { CLAUDE_SL_NOW_EPOCH: NOW + 600, CLAUDE_SL_DIALOGUE_FILE_MS: 3000, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 6000 });
-    assert.ok(res.ms < 2500, `nothing left to wait on: the closed entry is never read again (${res.ms} ms)`);
+    assert.ok((res.runMs ?? res.ms) < 2500, `nothing left to wait on: the closed entry is never read again (${res.runMs ?? res.ms} ms on the probe's own clock)`);
     const after = readJson(r.state);
     assert.deepEqual(stateEntry(after, f), stateEntry(before, f), 'the closed entry is carried forward byte-equal, checkedAt included');
     assert.equal(stateEntry(after, later)?.state, 'open', 'a missing file is re-read on every probe');
@@ -580,28 +585,37 @@ test('Q-7 — a render never waits for the process it starts: closed (stdout end
     assert.equal(starts.length, 1, 'the render started its probe');
     sb.pids.push(starts[0].pid);
     assert.ok(pidAlive(starts[0].pid), 'the started process is still running after the render closed');
-    assert.ok(run.ms <= median + 1500, `render ${run.ms.toFixed(0)} ms vs no-dialogue median ${median.toFixed(0)} ms — the render must not wait for its probe`);
+    // The stub sleeps 120 s, so a render that waited for it would take two minutes. The bound sits far
+    // below that and far above what a loaded machine adds to an ordinary render.
+    assert.ok(run.ms <= median + 15000, `render ${run.ms.toFixed(0)} ms vs no-dialogue median ${median.toFixed(0)} ms — the render must not wait for its probe`);
     assert.match(strip(run.stdout), /bsl\d/, 'stdout was complete at close');
   } finally { await sb.cleanup(); }
 });
 
 test('Q-7b — the same with the REAL probe on a hanging path (posix FIFO, Windows unanswered UNC)', { skip: noOfflineHang() }, async () => {
   const sb = sandbox();
-  let hang = null;
+  const hangs = [];
   try {
     const median = await noDialogueMedian(sb);
-    hang = await hangingPath(sb.files, 'q7');
-    const t = writeTranscript(sb, 'q7-hang', [legLine('m1'), toolLine('m1', psWatch(hang.path, 'Api-Claude'))]);
-    const env = { CLAUDE_SL_DIALOGUE_PROBE: undefined, CLAUDE_SL_DIALOGUE_FILE_MS: 1200, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 1500 };
+    // Twelve hanging paths and limits far past them keep the real probe busy for several seconds on
+    // every OS. A Windows unanswered UNC open gives up by itself after about 2 s, but twelve of them
+    // queue on libuv's pool of four (three rounds, about 6 s); a posix FIFO never gives up. So a render
+    // that waited for its probe would take seconds, and the probe is still running when a render that
+    // did not wait has closed, even on a loaded machine. The cleanup below ends the probe.
+    for (let i = 0; i < 12; i++) hangs.push(await hangingPath(sb.files, `q7-${i}`));
+    const lines = [];
+    hangs.forEach((h, i) => { lines.push(legLine(`m${i}`)); lines.push(toolLine(`m${i}`, psWatch(h.path, 'Api-Claude'))); });
+    const t = writeTranscript(sb, 'q7-hang', lines);
+    const env = { CLAUDE_SL_DIALOGUE_PROBE: undefined, CLAUDE_SL_DIALOGUE_FILE_MS: 20000, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 25000 };
     const run = await renderAsync(sb, 'q7-hang', t, { env });
     const pid = await guardPid(sb, 'q7-hang');
     assert.ok(pid, 'the render claimed the guard and recorded the probe pid');
     assert.ok(pidAlive(pid), 'the probe is still running when the render has already closed');
-    assert.ok(run.ms <= median + 1500, `render ${run.ms.toFixed(0)} ms vs no-dialogue median ${median.toFixed(0)} ms — the render must not wait for its probe`);
+    assert.ok(run.ms <= median + 4000, `render ${run.ms.toFixed(0)} ms vs no-dialogue median ${median.toFixed(0)} ms — the render must not wait for its probe`);
     assert.match(strip(run.stdout), /bsl\d/, 'stdout was complete at close');
   } finally {
-    for (const pid of sb.pids) await waitProbeExit(pid, 30000);
-    if (hang) await hang.close();
+    for (const pid of ownProbePids(sb.pids)) { try { process.kill(pid); } catch { /* gone */ } await waitProbeExit(pid, 30000); }
+    for (const h of hangs) await h.close();
     await sb.cleanup();
   }
 });
@@ -944,6 +958,7 @@ function sessionRig(fixtures, { sid = 'sess-s', label = 'Api-Claude' } = {}) {
   placeSessionTranscript(sb, sid, lines);
   const run = (env = {}, timeout = 20000) => {
     const r = cli(['--session', '--json'], { sb, env: { CLAUDE_CODE_SESSION_ID: sid, ...FAST_LIMITS, ...env }, timeout });
+    run.last = r;
     assert.equal(r.error, undefined, `--session did not exit within ${timeout} ms (stdout so far: ${r.stdout.slice(0, 200)}): ${r.error}`);
     // The printed JSON is the result. With a read still pending the CLI writes it and then kills its
     // own process (status 1 on Windows, a signal elsewhere), so the status is not part of the contract.
@@ -1042,9 +1057,8 @@ test('S-5b — a hanging path: unreadable with the null fields, ending at the pe
   try {
     const { sb, run } = sessionRig([hang.path]);
     try {
-      const t0 = Date.now();
       const out = run({ CLAUDE_SL_DIALOGUE_FILE_MS: HANG_FILE_MS, CLAUDE_SL_DIALOGUE_DEADLINE_MS: 6000 }, 8000);
-      assertNearLimit(Date.now() - t0, HANG_FILE_MS, 'the hanging read ends at its per-file limit');
+      assertNearLimit(run.last, HANG_FILE_MS, 'the hanging read ends at its per-file limit');
       for (const p of [hang.path]) {
         const d = byFile(out, p);
         assert.equal(d?.state, 'unreadable', `${p}: ${JSON.stringify(d)}`);
@@ -1206,7 +1220,7 @@ test('K-6 — a hanging path ends within the per-file limit, printing `unreadabl
   try {
     const r = cli(['--close', hang.path, '--record', REC], { sb, env: { ...FAST_LIMITS, CLAUDE_SL_DIALOGUE_FILE_MS: HANG_FILE_MS }, timeout: 8000 });
     assert.equal(r.error, undefined, `did not finish: ${r.error}`);
-    assertNearLimit(r.ms, HANG_FILE_MS, 'ends at its per-file limit');
+    assertNearLimit(r, HANG_FILE_MS, 'ends at its per-file limit');
     assert.ok(['unreadable', 'unconfirmed'].includes(word(r)), `got ${JSON.stringify(word(r))}`);
   } finally { await hang.close(); rmSync(sb.root, { recursive: true, force: true }); }
 });
@@ -1540,7 +1554,7 @@ const status = (sb, f, env = {}) => {
   assert.equal(r.error, undefined, `--status did not finish: ${r.error}`);
   const line = r.stdout.trim();
   assert.equal(line.split('\n').length, 1, `one JSON line: ${line}`);
-  return { ...JSON.parse(line), ms: r.ms };
+  return { ...JSON.parse(line), ms: r.ms, runMs: r.runMs };
 };
 
 test('ST-1 — --status reports each of its four states, with lastLine and lastTurn, and never writes', () => {
@@ -1577,7 +1591,7 @@ test('ST-2 — --status on a hanging path is `unreadable` at its per-file limit'
     const hang = await hangingPath(sb.files, 'st2');
     const s = status(sb, hang.path, { CLAUDE_SL_DIALOGUE_FILE_MS: HANG_FILE_MS });
     assert.equal(s.state, 'unreadable');
-    assertNearLimit(s.ms, HANG_FILE_MS, '--status on a hanging path');
+    assertNearLimit(s, HANG_FILE_MS, '--status on a hanging path');
   } finally { rmSync(sb.root, { recursive: true, force: true }); }
 });
 
@@ -1637,7 +1651,7 @@ test('K-12c — --append on a hanging path ends at its per-file limit, printing 
     const hang = await hangingPath(sb.files, 'k12c');
     const r = append(sb, hang.path, { CLAUDE_SL_DIALOGUE_FILE_MS: HANG_FILE_MS });
     assert.equal(r.error, undefined, `did not finish: ${r.error}`);
-    assertNearLimit(r.ms, HANG_FILE_MS, '--append on a hanging path');
+    assertNearLimit(r, HANG_FILE_MS, '--append on a hanging path');
     assert.ok(['unreadable', 'unconfirmed'].includes(r.stdout.trim()), `got ${JSON.stringify(r.stdout.trim())}`);
   } finally { rmSync(sb.root, { recursive: true, force: true }); }
 });

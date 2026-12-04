@@ -706,11 +706,11 @@ function runWalk(name, { pair = true, startPid = 9001 } = {}) {
   }
 }
 
-test('P8a — the chain reaches Windows Terminal: parent-walk, its pid reported', () => {
+test('P8a — the chain reaches Windows Terminal: parent-walk, the tab shell\'s pid reported, never the host\'s', () => {
   const { res, plan } = runWalk('chain-found');
   assert.equal(res.status, 0);
   assert.equal(plan.tile.captureMethod, 'parent-walk');
-  assert.equal(plan.tile.terminalPid, 4100);
+  assert.equal(plan.tile.terminalPid, 6004, 'the process just below WindowsTerminal.exe: the tab\'s shell');
 });
 
 test('P8b — the chain ends at the root without Windows Terminal: foreground fallback, no pid', () => {
@@ -734,8 +734,8 @@ test('P8d — a cycle (a → b → a): the walk terminates and falls back', () =
 });
 
 test('P8e — the process name matches case-insensitively and by whole basename only', () => {
-  assert.equal(runWalk('chain-found').plan.tile.terminalPid, 4100, 'WindowsTerminal.exe');
-  assert.equal(runWalk('chain-lower').plan.tile.terminalPid, 4100, 'windowsterminal.exe');
+  assert.equal(runWalk('chain-found').plan.tile.terminalPid, 6004, 'WindowsTerminal.exe');
+  assert.equal(runWalk('chain-lower').plan.tile.terminalPid, 8002, 'windowsterminal.exe');
   const near = runWalk('chain-near-miss').plan.tile;
   assert.equal(near.terminalPid, null, 'notWindowsTerminal.exe is not a match');
   assert.equal(near.captureMethod, 'foreground-sync');
@@ -745,6 +745,35 @@ test('P8f — a normal launch never reads the table: the seam is inert outside p
   const { plan } = runWalk('chain-found', { pair: false });
   assert.equal(plan.tile.captureMethod, 'foreground-sync');
   assert.ok(!('terminalPid' in plan.tile), 'no terminalPid key at all — distinct from P8b\'s null');
+});
+
+// Sprint 261204-standing-terminal-host. ONE WindowsTerminal.exe hosts every terminal window, so its main
+// window is whichever window it calls main — on FAT2 on 4 Dec 2026 that was another session's tab. The
+// walk keeps the tab's shell, whatever the processes between it and this one are called (an
+// auto-updated claude runs as claude.exe.old.<epoch>), and the window comes from that shell's console.
+test('P8g — the walk returns the tab\'s shell whatever claude\'s binary is called, and null when it starts at the host', () => {
+  const d = mkdtempSync(join(tmpdir(), 'ccl-proc-'));
+  try {
+    const run = (table, startPid) => {
+      const file = join(d, `t-${startPid}.json`);
+      writeFileSync(file, JSON.stringify(table), 'utf8');
+      return runLauncher({ workspaces: [], identity: IDENT, args: PAIR, env: { CC_LAUNCH_PROCTABLE: file, CC_LAUNCH_PROCPID: String(startPid) } }).plan.tile;
+    };
+    const renamed = [P(9001, 8002, 'node.exe'), P(8002, 7003, 'pwsh.exe'), P(7003, 6004, 'claude.exe.old.1787239328'), P(6004, 4100, 'pwsh.exe'), ...CHAIN_TAIL];
+    assert.equal(run(renamed, 9001).terminalPid, 6004, 'a renamed claude binary in the chain changes nothing');
+    const atHost = run(CHAIN_TAIL, 4100);
+    assert.equal(atHost.terminalPid, null, 'a walk that starts at the host has no tab below it');
+    assert.equal(atHost.captureMethod, 'foreground-sync');
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('P8h — the pair-mode window comes from the tab\'s console through the shared interop, never from a main window', () => {
+  const src = readFileSync(launcher, 'utf8');
+  assert.doesNotMatch(src, /MainWindowHandle/, 'no process\'s main window is ever read: the terminal host\'s is another session\'s as often as not');
+  assert.match(src, /\[OpenHere\.W\]::HostWindowOf\(/, 'the window is the owner of a console, through the interop');
+  assert.match(src, /join\(dirname\(fileURLToPath\(import\.meta\.url\)\), 'open-here-interop\.ps1'\)/, 'the interop is the one deployed beside the launcher');
 });
 
 // --- behaviour the dry-run cannot reach: structural rows (the T6/H6 pattern) ----------------------

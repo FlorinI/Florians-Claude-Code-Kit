@@ -47,7 +47,7 @@
 
 import { readFileSync, existsSync, statSync, readdirSync, appendFileSync, rmSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, hostname } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -573,20 +573,25 @@ function captureForegroundHwnd() {
 // --- pair mode: which terminal window is "this session's"? ---------------------------------------
 // At launch the terminal is the foreground window by construction. In pair mode it is not — the
 // command is issued from inside a running claude, and the user may have clicked elsewhere — but the
-// session's own ancestry knows: walk the parent-process chain from this process up to the
-// WindowsTerminal.exe hosting it (each Windows Terminal window is its own process) and take that
-// process's main window. The walk is a pure function over a [{pid, ppid, name}] table so it is
-// testable without a real process tree; it stops at the first match, a missing pid, a cycle, or the
-// root, and returns null when no Windows Terminal is found — the caller then falls back to the
-// foreground capture, exactly as at launch.
-function terminalPidFor(startPid, table) {
+// session's own ancestry knows. ONE WindowsTerminal.exe process hosts every terminal window on the
+// machine, so its main window is whichever window it calls main, often another session's; it is never
+// asked. The window comes from the tab's console instead: walk the parent-process chain from this
+// process up to the WindowsTerminal.exe hosting it and keep the process just below it, the tab's own
+// shell. That shell is attached to the tab's pseudo console, whose window is owned by the tab's
+// top-level window (consoleWindowHwnd, through the shared open-here-interop.ps1). The walk is a pure
+// function over a [{pid, ppid, name}] table so it is testable without a real process tree; it stops
+// at the host, a missing pid, a cycle, or the root, and returns null when no Windows Terminal is
+// found — the caller then falls back to the foreground capture, exactly as at launch.
+function consolePidFor(startPid, table) {
   const byPid = new Map(table.map((r) => [Number(r.pid), r]));
   const seen = new Set();
   let pid = Number(startPid);
+  let below = null;
   while (byPid.has(pid) && !seen.has(pid)) {
     seen.add(pid);
     const row = byPid.get(pid);
-    if (String(row.name).split(/[\\/]/).pop().toLowerCase() === 'windowsterminal.exe') return pid;
+    if (String(row.name).split(/[\\/]/).pop().toLowerCase() === 'windowsterminal.exe') return below;
+    below = pid;
     pid = Number(row.ppid);
   }
   return null;
@@ -607,31 +612,42 @@ function processTable() {
   try { const t = JSON.parse((r.stdout ? r.stdout.toString() : '').trim()); return Array.isArray(t) ? t : null; }
   catch (e) { tlog(`proctable: status=${r.status} parse failed ${e}`); return null; }
 }
-// The main window of a process, as a decimal HWND string; null when the process is gone or windowless.
-function mainWindowHwnd(pid) {
-  const ps = `$p=Get-Process -Id ${Number(pid)} -ErrorAction SilentlyContinue;if($p){[Console]::Out.Write($p.MainWindowHandle.ToInt64())}`;
-  const r = spawnSync('powershell.exe', psArgs(ps), { stdio: ['ignore', 'pipe', 'pipe'], timeout: 4000, windowsHide: true });
-  const out = (r.stdout ? r.stdout.toString() : '').trim();
-  tlog(`mainWindow pid=${pid}: status=${r.status} out=${JSON.stringify(out)}`);
-  return /^-?\d+$/.test(out) && out !== '0' ? out : null;
+// The terminal window hosting a console process, as a decimal HWND string; null when the interop is
+// missing, the process is gone, or it has no console. [OpenHere.W]::HostWindowOf attaches to the
+// process's console and returns the console window's owner: the tab's top-level window. The interop
+// is the shared one deployed beside this file. The result goes to a file, not stdout: HostWindowOf
+// frees and re-attaches this child's console, and console output written after that is lost.
+const INTEROP_FILE = join(dirname(fileURLToPath(import.meta.url)), 'open-here-interop.ps1');
+function consoleWindowHwnd(pid) {
+  if (!existsSync(INTEROP_FILE)) { tlog(`consoleWindow: ${INTEROP_FILE} missing`); return null; }
+  const outFile = join(tmpdir(), `cc-console-hwnd-${process.pid}.txt`);
+  const ps = `$o=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64utf8(outFile)}'));. ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64utf8(INTEROP_FILE)}')));[IO.File]::WriteAllText($o,[string][OpenHere.W]::HostWindowOf(${Number(pid)}).ToInt64())`;
+  try {
+    const r = spawnSync('powershell.exe', psArgs(ps), { stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, windowsHide: true });
+    let out = '';
+    try { out = readFileSync(outFile, 'utf8').trim(); } catch {}
+    tlog(`consoleWindow pid=${pid}: status=${r.status} out=${JSON.stringify(out)}`);
+    return /^-?\d+$/.test(out) && out !== '0' ? out : null;
+  } finally { try { rmSync(outFile, { force: true }); } catch {} }
 }
-let terminalPid = null;
+let consolePid = null;
 if (pair && !fakeTileResult) {          // the seam replaces the whole tiler path, the walk included
   const table = processTable();
   const startPid = (dryRun && process.env.CC_LAUNCH_PROCPID) ? Number(process.env.CC_LAUNCH_PROCPID) : process.pid;
-  if (table) terminalPid = terminalPidFor(startPid, table);
+  if (table) consolePid = consolePidFor(startPid, table);
 }
 
 // `wait`: pair mode blocks on the tiler (the /vscode report must follow the arrangement, and the
 // process would otherwise exit before the tiler runs); launch mode fires it and moves on to claude.
-// `terminalPid` is reported in pair mode only, so a launch-mode plan is distinguishable from a
+// `terminalPid` (the walk's console pid: the tab's shell) is reported in pair mode only, so a
+// launch-mode plan is distinguishable from a
 // pair-mode fallback by the missing key.
 const tilePlan = {
   enabled: tileEnabled, reason: tileReason, side: 'terminal-left', ratio: 0.5,
-  captureMethod: (pair && terminalPid) ? 'parent-walk' : 'foreground-sync',
+  captureMethod: (pair && consolePid) ? 'parent-walk' : 'foreground-sync',
   snapGroup: true, titleMatch: title, projectMatch,
   pollMs: 5000, pollStepMs: 200, wait: pair,
-  ...(pair ? { terminalPid } : {}),
+  ...(pair ? { terminalPid: consolePid } : {}),
 };
 
 // The detached tiler: polls up to pollMs for the VS Code window (Code.exe, title contains the project
@@ -853,15 +869,15 @@ if (pair && vsPlan.action === 'skip-no-cli') {
 if (!scrubList) console.error(`cc: ${SCRUB_FILE} is missing or invalid, so inherited session variables are not cleared. Reinstall to restore it.`);
 
 // Windows tiling: capture the terminal's HWND BEFORE VS Code opens. At launch the foreground window
-// IS the terminal at this instant; in pair mode the parent walk names the terminal's process and its
-// main window is taken, with the foreground capture as the fallback. Any failure → null → tiling
+// IS the terminal at this instant; in pair mode the parent walk names the tab's shell and the window
+// owning its console is taken, with the foreground capture as the fallback. Any failure → null → tiling
 // silently skipped; the claude launch is untouched.
 let termHwnd = null;
 let captureUsed = 'foreground-sync';   // the method that actually produced termHwnd (the plan's is the intent)
 if (tilePlan.enabled && !fakeTileResult) {
   tlog(`plan=${JSON.stringify(tilePlan)}`);
   try {
-    if (pair && terminalPid) { termHwnd = mainWindowHwnd(terminalPid); if (termHwnd) captureUsed = 'parent-walk'; }
+    if (pair && consolePid) { termHwnd = consoleWindowHwnd(consolePid); if (termHwnd) captureUsed = 'parent-walk'; }
     if (!termHwnd) termHwnd = captureForegroundHwnd();
   } catch (e) { termHwnd = null; tlog(`capture threw ${e}`); }
 }
@@ -946,6 +962,7 @@ let lastEntry = null;
 let poll = null;
 let finished = false;
 let child;
+const launchedAt = Date.now();
 try { child = spawn(claudeArgv[0], claudeArgv.slice(1), { stdio: 'inherit', env: childEnv }); }
 catch (e) { child = null; finishLaunch(null, e); }
 if (child) {
@@ -953,13 +970,29 @@ if (child) {
   readEntry();
   poll = setInterval(readEntry, 1000);
   child.on('error', (e) => finishLaunch(null, e));
-  child.on('exit', (code) => finishLaunch(code, null));
+  child.on('exit', (code, signal) => finishLaunch(code, null, signal));
 }
 
-function finishLaunch(code, error) {
+// Exit ledger: one JSON line per Claude Code exit in ~/.claude/claude-exits.ndjson, whichever config
+// home the session used, so crashes (a non-zero code, such as a Bun panic) can be dated and counted.
+// Windows records nothing when Bun crashes. Best-effort: a failed write never changes the exit.
+function recordExit(code, error, signal) {
+  try {
+    appendFileSync(join(homedir(), '.claude', 'claude-exits.ndjson'), JSON.stringify({
+      ts: new Date().toISOString(), host: hostname(), code: typeof code === 'number' ? code : null,
+      signal: signal || null, error: error ? String(error) : null,
+      minutes: Math.round((Date.now() - launchedAt) / 600) / 100,
+      cwd: loc, configDir: flags.configDir || null,
+      sessionId: lastEntry?.sessionId || null, name: lastEntry?.name || null,
+    }) + '\n');
+  } catch {}
+}
+
+function finishLaunch(code, error, signal = null) {
   if (finished) return;
   finished = true;
   if (poll) clearInterval(poll);
+  recordExit(code, error, signal);
 
   // The session's final name: its transcript's last recorded title (which catches a rename in the
   // last second before exit), else the registry's name, sanitised and carrying this launch's markers.
